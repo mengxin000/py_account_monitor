@@ -14,7 +14,7 @@ def configured_markets(config):
         if mode != "none":
             markets.append(("binance", mode))
     if getattr(config, "hyperliquid", {}).get("enabled", False):
-        markets.append(("hyperliquid", "perp"))
+        markets.append(("hyperliquid", config.hyperliquid.get("market", "perp")))
     if getattr(config, "okx", {}).get("enabled", False):
         markets.extend(("okx", {"SPOT": "spot", "MARGIN": "margin", "SWAP": "perp", "FUTURES": "futures"}[t])
                        for t in config.okx.get("inst_types", ["SPOT", "SWAP", "FUTURES"]))
@@ -60,7 +60,7 @@ def funding_breakdown(rows, markets):
     result = []
     for (exchange, market), amount in totals.items():
         label = EXCHANGE_NAMES.get(exchange, exchange or "未归属")
-        if counts[exchange] > 1:
+        if counts[exchange] > 1 or (exchange, market) == ("hyperliquid", "spot"):
             suffix = MARKET_NAMES.get(market, market or "未归属市场")
             label += (" " if suffix[0].isascii() else "") + suffix
         result.append({"label": label + "资费", "income": amount})

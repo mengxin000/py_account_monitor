@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from .funding import funding_breakdown
@@ -31,6 +33,34 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 def base_asset(symbol: object, aliases: dict[str, str] | None = None) -> str:
     """Return the report/matcher base for USDT and USDC quoted symbols."""
     return _exposure_key(str(symbol or "UNKNOWN"), aliases)
+
+
+def load_prior_six_days_trade_profit(day_dir: Path, aliases: dict[str, str]) -> dict[str, float]:
+    """Read only derived journals for the six trading days before this report."""
+    day = datetime.strptime(day_dir.name, "%Y%m%d").date()
+    totals: dict[str, float] = defaultdict(float)
+    logger = logging.getLogger(__name__)
+    for offset in range(1, 7):
+        earlier = day_dir.parent / (day - timedelta(days=offset)).strftime("%Y%m%d")
+        sources = [(path, "profit") for path in sorted((earlier / "matches").glob("*.jsonl"))]
+        sources.append((earlier / "exposure_matches.jsonl", "profit_delta"))
+        for path, amount_key in sources:
+            try:
+                for _, _, row in iter_jsonl(path):
+                    symbol = (row.get("current_symbol") or row.get("match_symbol")) if amount_key == "profit" else row.get("symbol")
+                    if not symbol:
+                        continue
+                    try:
+                        amount = float(row.get(amount_key, 0) or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if math.isfinite(amount):
+                        totals[base_asset(symbol, aliases)] += amount
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeError):
+                logger.warning("could not read prior trade profit path=%s", path, exc_info=True)
+    return dict(totals)
 
 
 @dataclass(slots=True)

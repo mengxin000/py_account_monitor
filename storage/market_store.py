@@ -10,8 +10,18 @@ import shutil
 import stat
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 LOGGER = logging.getLogger("binance_market_store")
+
+
+def valid_market_symbol(market: str, symbol: str) -> bool:
+    if market not in {"spot", "futures", "hyperliquid"}:
+        return False
+    if re.fullmatch(r"[A-Z0-9][A-Z0-9_.:-]*", symbol):
+        return True
+    return market == "hyperliquid" and bool(re.fullmatch(
+        r"@[0-9]+|[A-Z0-9][A-Z0-9_.-]*/[A-Z0-9][A-Z0-9_.-]*", symbol))
 
 
 class MarketStore:
@@ -25,12 +35,12 @@ class MarketStore:
     def write_batch(self, records):
         grouped = {}
         for market, symbol, record, metadata in records:
-            if market not in {"spot", "futures", "hyperliquid"} or not re.fullmatch(r"[A-Z0-9][A-Z0-9_.:-]*", symbol):
+            if not valid_market_symbol(market, symbol):
                 raise ValueError("invalid market archive key")
             # Bucket using capture time, never writer/parse time.
             micros = record.get("receivedTimeUs", record["receivedTimeMs"] * 1000)
             moment = datetime.fromtimestamp(micros // 1_000_000)
-            directory = self.root / moment.strftime("%Y%m%d") / market / symbol.replace(":", "%3A")
+            directory = self.root / moment.strftime("%Y%m%d") / market / quote(symbol, safe="")
             path = directory / ("windows.jsonl" if metadata else moment.strftime("%H.jsonl"))
             grouped.setdefault(path, []).append(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
         for path, lines in grouped.items():

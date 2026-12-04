@@ -2,6 +2,8 @@
 
 Hyperliquid统一账户永续与Binance现货/永续的组合配置、订单关联及切换方式见 [Hyperliquid适配说明](docs/HYPERLIQUID.md)。现有Binance配置和启动命令保持兼容。
 
+Lighter 永续目前仅开放账户接口和原始回包采集，启用方式见 [Lighter 只读采集](docs/LIGHTER.md)。
+
 ## 多账户独立组合
 
 终端按账户分块显示配置中的市场权益，不再固定保留 PM / USDM / Spot 三组列。`legs` 按配置顺序显示；旧式配置按 `spot`、`futures`、`hyperliquid` 在文件中出现的顺序显示，停用市场不占列。每条腿下显示 REST、私有流和整数 MMR；同一 PM 账户的现货和期货注明共用权益，不展示成两份独立资产。

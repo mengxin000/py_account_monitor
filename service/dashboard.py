@@ -28,7 +28,8 @@ def leg_view(exchange, market, status, config):
         return ("OKX " + MARKET_NAMES.get(market, market), "okx", status.get("okx_equity"),
                 status.get("okx_at"), status.get("okx_mmr"))
     if exchange == "hyperliquid":
-        return ("Hyperliquid", "hyperliquid", status.get("hyperliquid_equity"),
+        name = "Hyperliquid (现货腿，整户)" if market == "spot" else "Hyperliquid"
+        return (name, "hyperliquid", status.get("hyperliquid_equity"),
                 status.get("hyperliquid_at"), status.get("hyperliquid_mmr"))
     if exchange == "binance":
         scope = {"spot": "spot", "usdm": "usdm", "pm_margin": "pm", "pm_um": "pm"}.get(market)

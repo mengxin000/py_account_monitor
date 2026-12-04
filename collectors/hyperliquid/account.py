@@ -5,6 +5,9 @@ import logging
 import math
 import time
 from datetime import datetime, timedelta
+
+import aiohttp
+
 try:
     from ...connections.hyperliquid.rest import HyperliquidRestClient
     from ...connections.hyperliquid.user_stream import HyperliquidUserStream
@@ -13,13 +16,14 @@ except ImportError:
     from connections.hyperliquid.rest import HyperliquidRestClient
     from connections.hyperliquid.user_stream import HyperliquidUserStream
     from core.jsonl_io import iter_jsonl
-from .normalize import normalize_fill, normalize_order, symbol_for, rates
+from .normalize import is_spot_coin, normalize_fill, normalize_order, spot_pairs, symbol_for, rates
 
 
 class HyperliquidCollector:
     def __init__(self, account_id, store, config, on_trade, on_error, proxy=None):
         self.account_id, self.store, self.config = account_id, store, config
         self.address = config["address"]
+        self.is_spot = config.get("market", "perp") == "spot"
         self.logger = logging.getLogger(f"account_monitor.{account_id}.hyperliquid")
         self.rest = HyperliquidRestClient(config.get("rest_base_url", "https://api.hyperliquid.xyz"), proxy)
         self.on_trade = on_trade
@@ -29,13 +33,18 @@ class HyperliquidCollector:
         self.metadata = None
         self.account_mode = "unifiedAccount"  # Replaced by discovery before live metadata is loaded.
         self.metadata_at = 0
+        self._spot_meta = None
+        self._spot_meta_at = 0
+        self._spot_pairs = {}
+        self._spot_meta_lock = asyncio.Lock()
         self.perp_states = None
         self.perp_states_at = 0
         self.last_at = None
         self.equity = None
         self.last_orders = []
         self.on_market = None
-        self.stream = HyperliquidUserStream(self.address, self.message, on_connect=self.reconcile,
+        self.stream = HyperliquidUserStream(self.address, self.message,
+            on_connect=None if self.is_spot else self.reconcile, include_funding=not self.is_spot,
             on_error=on_error, proxy=proxy, logger=self.logger,
             url=config.get("websocket_url", "wss://api.hyperliquid.xyz/ws"))
 
@@ -66,17 +75,28 @@ class HyperliquidCollector:
     def envelope(self, kind, data, ms, received_us=None):
         return {"exchange": "hyperliquid", "source": "hyperliquid_stream",
                 "accountScope": "hyperliquid", "accountId": self.account_id,
+                "market": "spot" if self.is_spot else "perp",
                 "recordType": kind, "eventType": data.get("channel", "userFills"),
                 "eventTimeMs": ms, "receivedTimeUs": received_us or time.time_ns() // 1000,
                 "receivedTime": datetime.now().isoformat(timespec="microseconds"), "data": data}
+
+    async def get_spot_meta(self):
+        async with self._spot_meta_lock:
+            if self._spot_meta is None or time.monotonic() - self._spot_meta_at > 3600:
+                meta = await self.rest.info("spotMeta")
+                if self.is_spot:
+                    self._spot_pairs = spot_pairs(meta)
+                self._spot_meta = meta
+                self._spot_meta_at = time.monotonic()
+            return self._spot_meta
 
     async def fill(self, fill, received_us=None, *, source="hyperliquid_stream", is_snapshot=False):
         # Live-only trade collection. Do not acknowledge snapshot IDs: a later
         # live callback for that fill must still be eligible for persistence.
         if is_snapshot:
             return
-        # Spot fills are not part of this perpetual leg.
-        if str(fill["coin"]).startswith("@") or "/" in str(fill["coin"]):
+        coin = str(fill["coin"])
+        if is_spot_coin(coin) != self.is_spot:
             return
         ms = int(fill["time"])
         event_id = f"fill:{fill['coin']}:{fill['oid']}:{ms}:{fill['tid']}"
@@ -87,27 +107,51 @@ class HyperliquidCollector:
             oid = str(fill["oid"])
             cloid = fill.get("cloid") or self.cloids.get(oid)
             if not cloid and oid not in self.cloids:
-                response = await self.rest.info("orderStatus", user=self.address, oid=int(oid))
-                if response.get("status") == "order":
-                    cloid = response["order"]["order"].get("cloid")
-                self.cloids[oid] = cloid or ""
+                try:
+                    response = await self.rest.info("orderStatus", user=self.address, oid=int(oid))
+                    if response.get("status") == "order":
+                        cloid = response["order"]["order"].get("cloid")
+                    self.cloids[oid] = cloid or ""
+                except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
+                    if not self.is_spot:
+                        raise
+                    self.logger.warning("Hyperliquid spot cloid unavailable oid=%s: %s", oid, type(exc).__name__)
                 if not cloid:
-                    self.logger.warning("Hyperliquid fill has no cloid; left for Exposure oid=%s", oid)
-            normalized = normalize_fill(fill, self.account_id, self.config, cloid)
+                    self.logger.warning("Hyperliquid fill has no cloid oid=%s", oid)
             row = self.envelope("trade_callback", {"channel": "userFills", "fill": fill}, ms, received_us)
-            row.update(eventId=event_id, symbol=normalized["symbol"], normalizedOrder=normalized,
-                       commission=fill["fee"], nativePrice=fill["px"], source=source, isSnapshot=is_snapshot)
             now = datetime.fromtimestamp(ms / 1000)
+            row.update(eventId=event_id, commission=fill["fee"], nativePrice=fill["px"],
+                       source=source, isSnapshot=is_snapshot)
+            try:
+                if self.is_spot:
+                    await self.get_spot_meta()
+                normalized = normalize_fill(fill, self.account_id, self.config, cloid,
+                                            spot_pair=self._spot_pairs.get(coin))
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                if not self.is_spot:
+                    raise
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                row.update(recordType="unnormalized_trade_callback", symbol=coin, normalizationError=reason)
+                await asyncio.to_thread(self.store.append, "all_callbacks.jsonl", row, now=now)
+                self.logger.warning("Hyperliquid spot fill saved raw only coin=%s oid=%s: %s", coin, oid, reason)
+                self.market_fill(fill, oid, ms, source)
+                return
+            row.update(symbol=normalized["symbol"], normalizedOrder=normalized)
             await asyncio.to_thread(self.store.append, "all_callbacks.jsonl", row, now=now)
             await asyncio.to_thread(self.store.append, "trade_callbacks.jsonl", row, now=now)
             seen.add(event_id)  # A failed append must never acknowledge the fill.
             self.on_trade()
-            if self.on_market and not is_snapshot and source == "hyperliquid_stream" and abs(time.time() * 1000 - ms) < 15_000:
-                self.on_market({"e": "HYPERLIQUID_ORDER", "s": fill["coin"].upper(),
-                    "i": oid, "X": "EXECUTION_ONLY", "x": "TRADE", "l": fill["sz"],
-                    "T": ms, "t": fill["tid"], "_accountScope": "hyperliquid"})
+            self.market_fill(fill, oid, ms, source)
+
+    def market_fill(self, fill, oid, ms, source):
+        if self.on_market and source == "hyperliquid_stream" and abs(time.time() * 1000 - ms) < 15_000:
+            self.on_market({"e": "HYPERLIQUID_ORDER", "s": fill["coin"].upper(),
+                "nativeSymbol": fill["coin"], "i": oid, "X": "EXECUTION_ONLY", "x": "TRADE", "l": fill["sz"],
+                "T": ms, "t": fill["tid"], "_accountScope": "hyperliquid"})
 
     async def funding(self, item, received_us=None, *, source="hyperliquid_stream"):
+        if self.is_spot:
+            return
         delta = item.get("delta", item)
         ms = int(item["time"])
         # REST and WS describe the same hourly payment; use one common identity.
@@ -144,7 +188,8 @@ class HyperliquidCollector:
         elif channel == "orderUpdates":
             for update in data:
                 o = update["order"]
-                if str(o["coin"]).startswith("@") or "/" in str(o["coin"]):
+                coin = str(o["coin"])
+                if is_spot_coin(coin) != self.is_spot:
                     continue
                 self.cloids[str(o["oid"])] = o.get("cloid") or ""
                 if len(self.cloids) > 50000:
@@ -152,13 +197,25 @@ class HyperliquidCollector:
                 ms = int(update.get("statusTimestamp", o["timestamp"]))
                 row = self.envelope("order_callback", update, ms, received_us)
                 row["eventType"] = "orderUpdates"
-                row["orderView"] = normalize_order(update, self.config)
+                try:
+                    if self.is_spot:
+                        await self.get_spot_meta()
+                    row["orderView"] = normalize_order(update, self.config, self._spot_pairs.get(coin))
+                except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                    if not self.is_spot:
+                        raise
+                    row["orderView"] = normalize_order(update, self.config)
+                    row["normalizationError"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    self.logger.warning("Hyperliquid spot order kept with native symbol coin=%s: %s",
+                                        coin, row["normalizationError"])
                 row["symbol"] = row["orderView"]["s"]
                 await asyncio.to_thread(self.store.append, "all_callbacks.jsonl", row, now=datetime.fromtimestamp(ms / 1000))
                 if self.on_market:
                     self.on_market({**row["orderView"], "e": "HYPERLIQUID_ORDER", "_accountScope": "hyperliquid"})
 
     async def reconcile(self):
+        if self.is_spot:
+            return
         # Keep startup/reconnect/hourly FUNDING reconciliation, but never
         # import pre-start or disconnected-period trade history on this leg.
         # Live fills still resolve missing cloid via orderUpdates/orderStatus.
@@ -178,7 +235,7 @@ class HyperliquidCollector:
             if mode not in {"unifiedAccount", "default"}:
                 raise ValueError(f"unsupported Hyperliquid account mode: {mode}")
             meta, dexs, spot_meta = await asyncio.gather(
-                self.rest.info("meta"), self.rest.info("perpDexs"), self.rest.info("spotMeta"))
+                self.rest.info("meta"), self.rest.info("perpDexs"), self.get_spot_meta())
             dex_meta = {"": meta}
             for dex in dexs:
                 if dex and dex.get("name"):
@@ -341,18 +398,30 @@ class HyperliquidCollector:
                 "usdcToUsdt": conversion["USDC"]}
 
     async def open_orders(self):
-        # Read all deployed perpetual DEXs; Spot orders are excluded.
-        if self.metadata is None:
+        # Spot orders are returned by the default DEX query, not builder DEXs.
+        if not self.is_spot and self.metadata is None:
             raise ValueError("Hyperliquid metadata not ready")
+        dexes = ("",) if self.is_spot else self.metadata[0]
         output = []
-        for dex in self.metadata[0]:
+        for dex in dexes:
             rows = await self.rest.info("frontendOpenOrders", user=self.address, dex=dex)
+            if not isinstance(rows, list):
+                raise ValueError("Hyperliquid frontendOpenOrders response is not a list")
             for row in rows:
-                if str(row["coin"]).startswith("@") or "/" in str(row["coin"]):
+                coin = str(row["coin"])
+                if is_spot_coin(coin) != self.is_spot:
                     continue
-                output.append({"symbol": row["coin"].upper(), "orderId": str(row["oid"]),
-                    "clientOrderId": row.get("cloid") or "", "side": "BUY" if row["side"] == "B" else "SELL",
-                    "price": row["limitPx"], "origQty": row["sz"], "executedQty": 0})
+                view = {"symbol": coin.upper(), "orderId": str(row["oid"]),
+                        "clientOrderId": row.get("cloid") or "", "side": "BUY" if row["side"] == "B" else "SELL",
+                        "price": row["limitPx"], "origQty": row["sz"], "executedQty": 0}
+                if self.is_spot:
+                    view["nativeSymbol"] = coin
+                    if coin in self._spot_pairs:
+                        try:
+                            view["symbol"] = symbol_for(coin, self.config, self._spot_pairs[coin])
+                        except ValueError:
+                            pass  # The market collector can still use the native coin.
+                output.append(view)
         return output
 
     async def funding_loop(self, stop):

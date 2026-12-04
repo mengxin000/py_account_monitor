@@ -53,6 +53,7 @@ except ImportError:
 from .binance.normalize import source_metadata
 from .binance.equity import spot_equity
 from .hyperliquid.account import HyperliquidCollector
+from .lighter import LighterCollector
 try:
     from ..core.basis_diagnostic import make_snapshot as make_basis_snapshot
 except ImportError:
@@ -102,6 +103,7 @@ class AccountMonitorConfig:
     okx: dict[str, Any] = field(default_factory=dict, repr=False)
     bybit: dict[str, Any] = field(default_factory=dict, repr=False)
     matching_rules: dict | None = None
+    lighter: dict[str, Any] = field(default_factory=dict)
 
 
 def trading_day(now: datetime | None = None) -> str:
@@ -159,9 +161,9 @@ class JsonlEventStore:
         self._prepared_paths: set[Path] = set()
 
     def _path(self, filename: str, now: datetime | None = None) -> Path:
-        folder = _date_folder(self.root, now)
-        folder.mkdir(parents=True, exist_ok=True)
-        return folder / filename
+        path = _date_folder(self.root, now) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
 
     def append(self, filename: str, record: Mapping[str, Any], *, now: datetime | None = None) -> Path:
         path = self._path(filename, now)
@@ -263,13 +265,24 @@ class BinanceAccountMonitor:
             raise ValueError(f"unsupported futures.mode: {config.futures_mode}")
         validate_hyperliquid(config.hyperliquid)
         self.uses_hyperliquid = bool(config.hyperliquid.get("enabled", False))
+        self.hyperliquid_spot = self.uses_hyperliquid and config.hyperliquid.get("market") == "spot"
+        self.basis_diagnostic_enabled = (self.uses_hyperliquid and not self.hyperliquid_spot
+                                         and config.futures_mode == "usdm")
         self.uses_okx = bool(config.okx.get("enabled", False))
-        if config.spot_mode == "none" and config.futures_mode == "none" and not self.uses_hyperliquid and not self.uses_okx:
+        has_report_leg = (config.spot_mode != "none" or config.futures_mode != "none"
+                          or self.uses_hyperliquid or self.uses_okx)
+        uses_lighter = config.lighter.get("enabled", False)
+        self.lighter_raw_only = uses_lighter and not has_report_leg
+        if not has_report_leg and not uses_lighter:
             raise ValueError("at least one of spot.mode or futures.mode must be enabled")
         if config.futures_mode == "usdm" and config.usdm_credentials is None:
             raise ValueError("futures.mode=usdm requires usdm api_key and secret_key")
         self.uses_pm = config.spot_mode == "pm_margin" or config.futures_mode == "pm_um"
         self.store = JsonlEventStore(config.output_dir, config.account_id)
+        self.lighter = LighterCollector(config.account_id, self.store,
+            account_index=config.lighter["account_index"],
+            rest_interval_seconds=config.lighter["rest_interval_seconds"],
+            proxy=config.proxy) if uses_lighter else None
         self.stop_event = asyncio.Event()
         if self.uses_pm and config.credentials is None:
             raise ValueError("PM credentials are required for the selected spot/futures modes")
@@ -348,10 +361,12 @@ class BinanceAccountMonitor:
         # Funding REST results are queried repeatedly (and after restarts), so
         # keep the Binance transaction IDs in memory for de-duplication.
         self._funding_seen: set[str] = set()
-        self._load_funding_seen()
+        if not self.lighter_raw_only:
+            self._load_funding_seen()
         self._positions_warned = False
         self._funding_warned = False
-        self._load_baseline()
+        if not self.lighter_raw_only:
+            self._load_baseline()
 
     @staticmethod
     def _equity(account: Mapping[str, Any]) -> float | None:
@@ -378,7 +393,7 @@ class BinanceAccountMonitor:
                 self._baseline_day = trading_day()
                 return
             self._baseline_components = row.get("baselineComponents")
-            if row.get("tradingDay") == trading_day():
+            if self.basis_diagnostic_enabled and row.get("tradingDay") == trading_day():
                 self._basis_baseline = row.get("baselineBasisSnapshot")
             self._legacy_baseline = row.get("previousScopeBaseline")
             if row.get("baselineEquity") is not None:
@@ -658,7 +673,7 @@ class BinanceAccountMonitor:
             if component_times:
                 self._last_account_at = max(component_times)
         basis_latest = None
-        if self.hyperliquid and self.config.futures_mode == "usdm":
+        if self.basis_diagnostic_enabled:
             try:
                 basis_latest = make_basis_snapshot(bn_basis_positions, hl_snapshot, bn_basis_at, hl_time,
                                                    datetime.now(), self.config.hyperliquid.get("symbol_map", {}))
@@ -790,16 +805,19 @@ class BinanceAccountMonitor:
                     self._funding_warned = True
 
     async def run(self) -> None:
-        rest_task = asyncio.create_task(self._rest_loop())
-        funding_task = asyncio.create_task(self._funding_loop())
-        tasks = [rest_task, funding_task]
+        tasks = []
+        if not self.lighter_raw_only:
+            tasks.extend((asyncio.create_task(self._rest_loop()), asyncio.create_task(self._funding_loop())))
+        if self.lighter:
+            tasks.append(asyncio.create_task(self.lighter.run(self.stop_event)))
         if self.okx:
             tasks.append(asyncio.create_task(self.okx.run(self.stop_event)))
         if self.bybit_stream:
             tasks.append(asyncio.create_task(self.bybit_stream.run(self.stop_event)))
         if self.hyperliquid:
             tasks.append(asyncio.create_task(self.hyperliquid.stream.run(self.stop_event)))
-            tasks.append(asyncio.create_task(self.hyperliquid.funding_loop(self.stop_event)))
+            if not self.hyperliquid_spot:
+                tasks.append(asyncio.create_task(self.hyperliquid.funding_loop(self.stop_event)))
         if self.user_stream is not None:
             tasks.append(asyncio.create_task(self.user_stream.run(self.stop_event)))
         if self.usdm_stream is not None:
@@ -993,12 +1011,12 @@ def load_config(path: Path) -> AccountMonitorConfig:
         output_dir = path.parent.parent / output_dir
     if "legs" in raw_values:
         report_markets = tuple((leg["exchange"], leg["market"]) for leg in raw_values["legs"].values()
-                               if leg.get("exchange") != "bybit")
+                               if leg.get("exchange") not in {"bybit", "lighter"})
     else:
         selections = {
             "spot": ("binance", spot_mode) if spot_mode != "none" else None,
             "futures": ("binance", futures_mode) if futures_mode != "none" else None,
-            "hyperliquid": ("hyperliquid", "perp") if values.get("hyperliquid", {}).get("enabled", False) else None,
+            "hyperliquid": ("hyperliquid", values["hyperliquid"].get("market", "perp")) if values.get("hyperliquid", {}).get("enabled", False) else None,
         }
         order = dict.fromkeys([*raw_values, *selections])
         report_markets = tuple(selections[key] for key in order if selections.get(key))
@@ -1019,6 +1037,7 @@ def load_config(path: Path) -> AccountMonitorConfig:
         okx=dict(values.get("okx", {})),
         bybit=bybit_values,
         matching_rules=values.get("matching_rules"),
+        lighter=values["lighter"] if "legs" in raw_values else {},
         output_dir=output_dir,
         rest_interval_seconds=float(values.get("rest_interval_seconds", 5.0)),
         include_balance=bool(values.get("include_balance", True)),

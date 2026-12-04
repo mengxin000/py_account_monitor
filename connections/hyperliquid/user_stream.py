@@ -8,11 +8,14 @@ import aiohttp
 
 class HyperliquidUserStream:
     def __init__(self, address, on_message, *, on_connect=None, on_error=None,
-                 url="wss://api.hyperliquid.xyz/ws", proxy=None, logger=None):
+                 url="wss://api.hyperliquid.xyz/ws", proxy=None, logger=None, include_funding=True):
         self.address, self.on_message = address, on_message
         self.on_connect, self.on_error = on_connect, on_error
         self.url, self.proxy = url, proxy
         self.logger = logger or logging.getLogger(__name__)
+        self.feeds = {"userFills", "orderUpdates", "allDexsClearinghouseState"}
+        if include_funding:
+            self.feeds.add("userFundings")
         self.connected = False
         self.received_events = 0
 
@@ -24,7 +27,7 @@ class HyperliquidUserStream:
                 async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
                     async with session.ws_connect(self.url, heartbeat=20, proxy=self.proxy) as ws:
                         self.received_events = 0
-                        feeds = {"userFills", "orderUpdates", "userFundings", "allDexsClearinghouseState"}
+                        feeds = self.feeds
                         for kind in sorted(feeds):
                             subscription = {"type": kind, "user": self.address}
                             if kind == "userFills":

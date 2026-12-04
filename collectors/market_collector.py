@@ -16,9 +16,9 @@ from pathlib import Path
 import aiohttp
 
 try:
-    from ..storage.market_store import MarketStore
+    from ..storage.market_store import MarketStore, valid_market_symbol
 except ImportError:
-    from storage.market_store import MarketStore
+    from storage.market_store import MarketStore, valid_market_symbol
 
 LOGGER = logging.getLogger("binance_market_collector")
 try:
@@ -112,8 +112,8 @@ class MarketCollector:
             market, order = "hyperliquid", event
         else:
             return
-        symbol = str(order.get("s", "")).upper()
-        if not re.fullmatch(r"[A-Z0-9][A-Z0-9_.:-]*", symbol):
+        symbol = str(order.get("nativeSymbol") or order.get("s", "")).upper()
+        if not valid_market_symbol(market, symbol):
             return
         now = time.time()
         key = market, symbol
@@ -190,6 +190,8 @@ class MarketCollector:
                 if bid is None or ask is None: return
                 event = {"s": event["coin"].upper(), "E": event["time"],
                          "b": bid["px"], "B": bid["sz"], "a": ask["px"], "A": ask["sz"]}
+            if market == "futures" and event.get("st") not in (None, 1, "1"):
+                return  # Only USD-M books belong to the futures archive here.
             key = market, str(event.get("s", "")).upper()
             if key in self.states:
                 self.quote_event(key, event, envelope["receivedTimeUs"] / 1_000_000, envelope)
@@ -274,7 +276,7 @@ class MarketCollector:
                             self.emit((m, symbol), {"kind":"disconnected", "receivedTimeMs":time.time_ns()//1_000_000}, True)
                     await asyncio.sleep(3)
             return
-        url = "wss://stream.binance.com:9443/ws" if market == "spot" else "wss://fstream.binance.com/ws"
+        url = "wss://stream.binance.com:9443/ws" if market == "spot" else "wss://fstream.binance.com/public/stream"
         delay = 1
         request_id = 0
         while not self.stopping:
@@ -395,7 +397,10 @@ class MarketCollector:
                                 if key[0] == "hyperliquid":
                                     state.orders = {x for x in state.orders if x[0] != account}
                             for row in rows:
-                                state = self.ensure(("hyperliquid", row["symbol"].upper()), now)
+                                symbol = str(row.get("nativeSymbol") or row["symbol"]).upper()
+                                if not valid_market_symbol("hyperliquid", symbol):
+                                    continue
+                                state = self.ensure(("hyperliquid", symbol), now)
                                 state.orders.add((account, "hyperliquid:" + row["orderId"]))
                             for key, state in self.states.items():
                                 if key[0] == "hyperliquid":

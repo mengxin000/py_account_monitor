@@ -25,7 +25,7 @@ try:
     from ..reports.email_report import send_reports
     from ..reports.excel_report import build_workbook
     from ..reports.html_report import build_html
-    from ..reports.report_data import load_report_data
+    from ..reports.report_data import load_prior_six_days_trade_profit, load_report_data
     from ..reports.funding import configured_markets
     from ..reports.basis_diagnostic import build_basis_diagnostic
     from ..replay.batch_replay import replay_day, load_underlying_alias, read_trade_sources
@@ -36,7 +36,7 @@ except ImportError:  # running from the project directory
     from reports.email_report import send_reports
     from reports.excel_report import build_workbook
     from reports.html_report import build_html
-    from reports.report_data import load_report_data
+    from reports.report_data import load_prior_six_days_trade_profit, load_report_data
     from reports.funding import configured_markets
     from reports.basis_diagnostic import build_basis_diagnostic
     from replay.batch_replay import replay_day, load_underlying_alias, read_trade_sources
@@ -69,10 +69,11 @@ def _generate_and_send_reports(monitors, email_path, base, day, service_config=N
         html_parts = [f"<h2>Binance账户监控报告 {day}</h2>"]
         aliases = load_underlying_alias()
         for monitor in monitors:
+            if getattr(monitor, "lighter_raw_only", False):
+                continue
             day_dir = monitor.store.root / day
             output_dir = base / "output" / monitor.config.account_id / day
-            if (getattr(monitor, "hyperliquid", None) and getattr(monitor.config, "futures_mode", None) == "usdm"
-                    and day_dir.exists()):
+            if getattr(monitor, "basis_diagnostic_enabled", False) and day_dir.exists():
                 try:
                     build_basis_diagnostic(day_dir / "equity.json", output_dir / "basis_diagnostic.html",
                                            monitor.config.account_id, day, aliases)
@@ -91,7 +92,9 @@ def _generate_and_send_reports(monitors, email_path, base, day, service_config=N
                                         aliases=aliases, trade_sources=sources)
                 data.funding_markets = configured_markets(monitor.config)
                 xlsx = build_workbook(data, output_dir / f"{monitor.config.account_id}_{day}.xlsx")
-                html_path = build_html(data, output_dir / f"{monitor.config.account_id}_{day}.html")
+                prior_profit = load_prior_six_days_trade_profit(day_dir, aliases)
+                html_path = build_html(data, output_dir / f"{monitor.config.account_id}_{day}.html",
+                                       prior_trade_profit=prior_profit)
                 attachments.append(xlsx)
                 html_parts.append(html_path.read_text(encoding="utf-8"))
                 LOGGER.info("report generated account=%s final=%s xlsx=%s", monitor.config.account_id, final, xlsx)
@@ -243,23 +246,25 @@ async def run(service_path: Path) -> None:
         configs = [replace(c, proxy=c.proxy or shared_proxy) for c in configs]
     monitors = [BinanceAccountMonitor(c) for c in configs]
     market_settings = dict(service_config.get("market_data", {}))
-    proxies = {c.proxy for c in configs if c.proxy}
+    market_monitors = [monitor for monitor in monitors if not monitor.lighter_raw_only]
+    proxies = {m.config.proxy for m in market_monitors if m.config.proxy}
     if "proxy" not in market_settings:
         if shared_proxy:
             market_settings["proxy"] = shared_proxy
         elif len(proxies) == 1:
             market_settings["proxy"] = next(iter(proxies))
-        elif len(proxies) > 1:
+        elif len(proxies) > 1 and market_settings.get("enabled", True):
             raise ValueError("multiple account proxies: specify market_data.proxy for shared market data")
     market = MarketCollector(service_path.parent.parent / "runtime" / "raw", market_settings)
-    for monitor in monitors:
+    for monitor in market_monitors:
         monitor.market_collector = market
         if monitor.hyperliquid:
             account_id = monitor.config.account_id
             monitor.hyperliquid.on_market = lambda event, account_id=account_id: market.order_event(account_id, event)
     report_state: dict[str, datetime | None] = {"last_report": None, "next_report": None}
     tasks = [asyncio.create_task(monitor.run()) for monitor in monitors]
-    tasks.append(asyncio.create_task(market.run(monitors)))
+    if market_monitors:
+        tasks.append(asyncio.create_task(market.run(market_monitors)))
     tasks.append(asyncio.create_task(_report_loop(monitors, email_path, interval, first_delay, service_path.parent.parent, report_state, service_config)))
     tasks.append(asyncio.create_task(_final_day_report_loop(monitors, email_path, service_path.parent.parent, service_config)))
     tasks.append(asyncio.create_task(_dashboard(monitors, report_state)))

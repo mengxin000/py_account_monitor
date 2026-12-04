@@ -1,4 +1,4 @@
-"""Resolve account-local Binance, Hyperliquid, OKX and Bybit leg configuration."""
+"""Resolve account-local exchange leg configuration."""
 import math
 import re
 from .credentials import credential_pair
@@ -11,18 +11,29 @@ def resolve_legs(values):
     if not isinstance(legs, dict) or not 1 <= len(legs) <= 2:
         raise ValueError("legs must contain one or two named legs")
     result = dict(values)
-    result.update(spot={"mode": "none"}, futures={"mode": "none"}, usdm={}, hyperliquid={"enabled": False}, okx={"enabled": False}, bybit={"enabled": False, "categories": []})
+    result.update(spot={"mode": "none"}, futures={"mode": "none"}, usdm={}, hyperliquid={"enabled": False}, okx={"enabled": False}, bybit={"enabled": False, "categories": []}, lighter={"enabled": False})
     used = set()
     pm_pair = None
     for name, leg in legs.items():
         if not isinstance(leg, dict):
             raise ValueError(f"leg {name} must be an object")
         exchange, market = leg.get("exchange"), leg.get("market")
-        if exchange == "hyperliquid" and market == "perp":
+        if exchange == "hyperliquid" and market in {"spot", "perp"}:
             if "hyperliquid" in used:
                 raise ValueError("only one Hyperliquid account is supported per monitoring account")
             result["hyperliquid"] = {**leg, "enabled": True, "leg": name}
             used.add("hyperliquid")
+        elif exchange == "lighter" and market == "perp":
+            if "lighter" in used:
+                raise ValueError("only one Lighter account is supported per monitoring account")
+            index = leg.get("account_index")
+            if type(index) is not int or index < 0:
+                raise ValueError(f"leg {name}: Lighter account_index must be a non-negative integer")
+            interval = leg.get("rest_interval_seconds", 60)
+            if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0:
+                raise ValueError(f"leg {name}: Lighter rest_interval_seconds must be positive and finite")
+            result["lighter"] = {"enabled": True, "account_index": index, "rest_interval_seconds": interval}
+            used.add("lighter")
         elif exchange == "okx" and market in {"spot", "margin", "perp", "futures"}:
             inst_type = {"spot": "SPOT", "margin": "MARGIN", "perp": "SWAP", "futures": "FUTURES"}[market]
             settings = {**values.get("okx", {}), **leg.get("credentials", {}), **leg, "enabled": True}
@@ -85,6 +96,8 @@ def resolve_legs(values):
 def validate_hyperliquid(config):
     if not config.get("enabled", False):
         return
+    if config.get("market", "perp") not in {"spot", "perp"}:
+        raise ValueError("hyperliquid.market must be spot or perp")
     if not re.fullmatch(r"0x[0-9a-fA-F]{40}", config.get("address", "")):
         raise ValueError("hyperliquid.address must be the actual 0x account/subaccount address")
     rate = float(config.get("usdc_to_usdt", 1))

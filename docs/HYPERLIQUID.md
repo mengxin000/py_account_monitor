@@ -1,4 +1,4 @@
-# Hyperliquid永续与Binance组合监控
+# Hyperliquid与Binance组合监控
 
 启动命令不变：`uv run binance-monitor`。
 多账户文件仍然是`config/accounts.local.json`，其`accounts`继续引用各单账户配置。
@@ -41,7 +41,7 @@
 
 地址必须是实际账户地址，不是API agent钱包地址。Hyperliquid只读监控不需要私钥。
 Hyperliquid 通过 `userAbstraction` 自动识别 `unifiedAccount` 和 `default`，无需增加模式配置。
-`unifiedAccount` 保留共享现货余额加合约浮盈的原逻辑；`default` 将现货 total（含冻结部分，不另加 hold）与各 DEX 的 marginSummary.accountValue 分别估值后相加，不重复加浮盈。
+`unifiedAccount` 估值使用共享现货余额，不再另加合约浮盈；`default` 将现货 total（含冻结部分，不另加 hold）与各 DEX 的 marginSummary.accountValue 分别估值后相加，不重复加浮盈。
 default 包括无持仓但有现金的 DEX，也保留负权益；各 DEX 每轮重新查询，任一查询/估值失败时不发布合计权益，不把缺失值当零。
 default 的 MMR 为各 DEX 全仓维持保证金 / crossMarginSummary.accountValue 的最大百分比；这是全仓风险指标，不表示逐仓仓位的清算距离。
 模式记录在 equity.json 的 hyperliquidState 与 baselineComponents 中；重启复用同模式基准，09:30 依旧换日。若模式变更则记录警告并重建基准，避免混算。
@@ -60,6 +60,25 @@ default 的 MMR 为各 DEX 全仓维持保证金 / crossMarginSummary.accountVal
 | pm_um | PM UM永续 |
 
 Binance永续 + Hyperliquid永续：将上例币安腿`market`改为`usdm`或`pm_um`，使用对应账户的凭证。
+
+### Binance 合约 + Hyperliquid 现货
+
+在同一账户的 `legs` 里，把币安腿设为 `usdm`（或 `pm_um`），Hyperliquid 腿设为：
+
+```json
+{
+  "exchange": "hyperliquid",
+  "market": "spot",
+  "address": "0x填写实际主账户或子账户地址",
+  "usdc_to_usdt": 1.0
+}
+```
+
+现货订单和成交复用原有账户订阅，忽略初始成交快照；`spotMeta` 提供 `@<index>` 等原生交易对对应的实际币种。可选 `symbol_map` 以该原生 ID 为键，例如将 `@107` 对应为 `HYPEUSDC`；改名不改变成交的真实计价币。手续费按 `feeToken` 折算：用基础币支付时按本笔成交价折算，其他非报价币可用 `token_rates` 配置。无法可靠折算的回包仅留在 `all_callbacks.jsonl`，并在运行日志标记，不纳入配对。参见 [官方现货元数据](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/spot) 和 [成交回包字段](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)。
+
+两边继续按已有 `cloid` / `oid` 引用匹配。Hyperliquid 仍按整户估值，现货腿不采集资金费；如果当日从永续切换过来，已经入账的当天历史资金费不会删除，建议在交易日边界切换。这个组合不生成仅适用于双永续的基差诊断。
+
+公共行情沿用已有挂单按需订阅和成交窗口。Binance 合约使用 `bookTicker`，Hyperliquid 现货使用 `bbo`，以原生交易对订阅（例如 `@107`）。归档仍在 `runtime/raw`，现货原生 ID 做文件名转义，例如 `hyperliquid/%40107`、`hyperliquid/PURR%2FUSDC`。总开关仍是多账户配置里的 `market_data.enabled`。
 
 换回Binance现货 + Binance永续：保留币安腿，将`hedge`改为：
 
