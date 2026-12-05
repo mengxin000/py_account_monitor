@@ -27,12 +27,14 @@ try:
     from ..connections.hyperliquid.rest import HyperliquidRestClient
     from ..config.credentials import credential_pair
     from ..config.legs import resolve_legs
+    from ..collectors.hyperliquid.normalize import extend_spot_rates, rates
 except ImportError:  # `python -m cli.check_account_assets` from project root
     from connections.binance.base import BinanceCredentials
     from connections.binance.rest import BinanceRestClient
     from connections.hyperliquid.rest import HyperliquidRestClient
     from config.credentials import credential_pair
     from config.legs import resolve_legs
+    from collectors.hyperliquid.normalize import extend_spot_rates, rates
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -144,8 +146,6 @@ async def check_binance(data: dict[str, Any], config_path: Path, proxy: str | No
 
 
 async def check_hyperliquid(config: dict[str, Any], proxy: str | None) -> None:
-    from collectors.hyperliquid.normalize import rates
-
     client = HyperliquidRestClient(config["rest_base_url"], proxy=proxy)
     address = config["address"]
     print("\n=== Hyperliquid ===")
@@ -169,18 +169,8 @@ async def check_hyperliquid(config: dict[str, Any], proxy: str | None) -> None:
             raise ValueError("spotClearinghouseState returned no balances list")
 
         unresolved = {str(row["coin"]) for row in balances if number(row.get("total"), "balance") and row["coin"] not in conversion}
-        contexts = None
         if unresolved:
-            contexts = await client.info("spotMetaAndAssetCtxs")
-            for pair, ctx in zip(contexts[0]["universe"], contexts[1]):
-                base, quote = (tokens.get(int(i)) for i in pair["tokens"])
-                if base and quote in conversion and base not in conversion:
-                    try:
-                        price = number(ctx.get("markPx"), f"{base} markPx")
-                    except (TypeError, ValueError):
-                        continue
-                    if price > 0:
-                        conversion[base] = price * conversion[quote]
+            extend_spot_rates(conversion, await client.info("spotMetaAndAssetCtxs"))
 
         unresolved = sorted(coin for coin in unresolved if coin not in conversion)
         if unresolved:

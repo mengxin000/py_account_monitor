@@ -16,7 +16,7 @@ except ImportError:
     from connections.hyperliquid.rest import HyperliquidRestClient
     from connections.hyperliquid.user_stream import HyperliquidUserStream
     from core.jsonl_io import iter_jsonl
-from .normalize import is_spot_coin, normalize_fill, normalize_order, spot_pairs, symbol_for, rates
+from .normalize import extend_spot_rates, is_spot_coin, normalize_fill, normalize_order, spot_pairs, symbol_for, rates
 
 
 class HyperliquidCollector:
@@ -253,26 +253,14 @@ class HyperliquidCollector:
         if not isinstance(balances, list):
             raise ValueError("Hyperliquid spot balances unavailable")
         tokens = {int(t["index"]): t["name"] for t in spot_meta["tokens"]}
-        spot_contexts = None
+        spot_prices_loaded = False
 
         async def conversion_rate(coin):
             """Load spot valuation only for assets actually needed by this account."""
-            nonlocal spot_contexts
-            if coin not in conversion:
-                if spot_contexts is None:
-                    spot_contexts = await self.rest.info("spotMetaAndAssetCtxs")
-                # Preserve explicitly configured rates. Only use positive,
-                # finite spot marks with an already valued quote currency.
-                for pair, ctx in zip(spot_contexts[0]["universe"], spot_contexts[1]):
-                    base, quote = (tokens.get(int(i)) for i in pair["tokens"])
-                    if base and base not in conversion and quote in conversion:
-                        try:
-                            price = float(ctx.get("markPx"))
-                            value = price * conversion[quote]
-                        except (TypeError, ValueError):
-                            continue
-                        if math.isfinite(value) and value > 0:
-                            conversion[base] = value
+            nonlocal spot_prices_loaded
+            if coin not in conversion and not spot_prices_loaded:
+                extend_spot_rates(conversion, await self.rest.info("spotMetaAndAssetCtxs"))
+                spot_prices_loaded = True
             if coin not in conversion:
                 raise ValueError(f"cannot value active Hyperliquid asset/collateral {coin}: missing spot conversion rate")
             return conversion[coin]

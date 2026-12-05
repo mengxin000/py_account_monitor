@@ -48,6 +48,35 @@ def rates(config):
     return result
 
 
+def extend_spot_rates(conversion, response):
+    """Fill missing token rates using spot marks keyed by the native market ID."""
+    meta, contexts = response
+    tokens = {int(token["index"]): token["name"] for token in meta["tokens"]}
+    marks = {}
+    for ctx in contexts:
+        coin = ctx.get("coin")
+        if not isinstance(coin, str) or not coin:
+            continue
+        try:
+            mark = float(ctx.get("markPx"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(mark) and mark > 0:
+            marks[coin] = mark
+
+    # Keep explicit token_rates. The universe may contain holes or be ordered
+    # differently to contexts, so neither list position is a price key.
+    for pair in meta["universe"]:
+        base, quote = (tokens.get(int(i)) for i in pair["tokens"])
+        if not base or base in conversion or quote not in conversion:
+            continue
+        mark = marks.get(pair["name"]) or marks.get(f"@{pair['index']}")
+        if mark is not None:
+            value = mark * conversion[quote]
+            if math.isfinite(value) and value > 0:
+                conversion[base] = value
+
+
 def normalize_fill(fill, account_id, config, cloid="", *, spot_pair=None):
     coin = str(fill["coin"])
     spot = is_spot_coin(coin)
