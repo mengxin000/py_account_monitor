@@ -18,7 +18,7 @@ def resolve_legs(values):
         if not isinstance(leg, dict):
             raise ValueError(f"leg {name} must be an object")
         exchange, market = leg.get("exchange"), leg.get("market")
-        if exchange == "hyperliquid" and market in {"spot", "perp"}:
+        if exchange == "hyperliquid" and market in {"spot", "perp", "auto"}:
             if "hyperliquid" in used:
                 raise ValueError("only one Hyperliquid account is supported per monitoring account")
             result["hyperliquid"] = {**leg, "enabled": True, "leg": name}
@@ -96,8 +96,8 @@ def resolve_legs(values):
 def validate_hyperliquid(config):
     if not config.get("enabled", False):
         return
-    if config.get("market", "perp") not in {"spot", "perp"}:
-        raise ValueError("hyperliquid.market must be spot or perp")
+    if config.get("market", "perp") not in {"spot", "perp", "auto"}:
+        raise ValueError("hyperliquid.market must be spot, perp or auto")
     if not re.fullmatch(r"0x[0-9a-fA-F]{40}", config.get("address", "")):
         raise ValueError("hyperliquid.address must be the actual 0x account/subaccount address")
     rate = float(config.get("usdc_to_usdt", 1))

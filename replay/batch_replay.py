@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import Any
 try:
     from ..core.models import callback_event
+    from ..config.legs import resolve_legs
 except ImportError:
     from core.models import callback_event
+    from config.legs import resolve_legs
 
 try:
     from ..core.legacy_matching import LegacyMatcher
@@ -97,7 +99,8 @@ def read_trade_sources(day_dir: Path) -> dict[str, list]:
 
 
 def replay_day(day_dir: Path, *, aliases: dict[str, str] | None = None,
-               trade_sources: dict[str, list] | None = None, matching_rules=None) -> dict[str, Any]:
+               trade_sources: dict[str, list] | None = None, matching_rules=None,
+               exposure_same_market: bool = False) -> dict[str, Any]:
     aliases = load_underlying_alias() if aliases is None else dict(aliases)
     events: list[tuple[int, str, int, int, dict[str, Any]]] = []
     sources = read_trade_sources(day_dir) if trade_sources is None else trade_sources
@@ -150,7 +153,7 @@ def replay_day(day_dir: Path, *, aliases: dict[str, str] | None = None,
         records.extend(matcher.records)
         records_by_base[base] = list(matcher.records)
 
-        exposure.extend(matcher.handle_not_match_order())
+        exposure.extend(matcher.handle_not_match_order(same_market=exposure_same_market))
         exposure_remain.extend({"kind": "buy_exposure_remain", "small_residual": abs(o.quantity) <= 1e-8, **asdict(o)} for o in matcher.buy_not_match_orders)
         exposure_remain.extend({"kind": "sell_exposure_remain", "small_residual": abs(o.quantity) <= 1e-8, **asdict(o)} for o in matcher.sell_not_match_orders)
         buy_unmatched_count += len(matcher.buy_not_match_orders)
@@ -199,10 +202,12 @@ def replay_day(day_dir: Path, *, aliases: dict[str, str] | None = None,
 def main() -> None:
     parser = argparse.ArgumentParser(description="Replay one day's Binance fill JSONL")
     parser.add_argument("--day-dir", type=Path, required=True, help="runtime/<account>/YYYYMMDD")
-    parser.add_argument("--account-config", type=Path, help="account local JSON containing matching_rules")
+    parser.add_argument("--account-config", type=Path, help="account local JSON for matching and Exposure policy")
     args = parser.parse_args()
-    rules = json.loads(args.account_config.read_text(encoding="utf-8-sig")).get("matching_rules") if args.account_config else None
-    result = replay_day(args.day_dir.resolve(), matching_rules=rules)
+    config = resolve_legs(json.loads(args.account_config.read_text(encoding="utf-8-sig"))) if args.account_config else {}
+    hyperliquid = config.get("hyperliquid", {})
+    result = replay_day(args.day_dir.resolve(), matching_rules=config.get("matching_rules"),
+                        exposure_same_market=bool(hyperliquid.get("enabled") and hyperliquid.get("market") == "auto"))
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

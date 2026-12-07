@@ -61,7 +61,7 @@ class Journal:
 def event_identity(row):
     if row.get("normalizedOrder"):
         n = row["normalizedOrder"]
-        return (n["exchange"], n["account_id"], n["symbol"], n["system_id"], n["execution_id"])
+        return (n["exchange"], n["account_id"], n.get("market_type"), n["symbol"], n["system_id"], n["execution_id"])
     event = row.get("data", row)
     order = event.get("o") if isinstance(event.get("o"), dict) else event
     scope = row.get("accountScope") or event.get("fs") or event.get("e")
@@ -71,9 +71,10 @@ def event_identity(row):
 
 
 class AccountProjection:
-    def __init__(self, root, matching_rules=None):
+    def __init__(self, root, matching_rules=None, *, exposure_same_market=False):
         self.root = Path(root)
         self.matching_rules = matching_rules
+        self.exposure_same_market = exposure_same_market
         self.journal = Journal(self.root / "trade_callbacks.jsonl")
         self.events = []
         self.seen = set()
@@ -103,7 +104,7 @@ class AccountProjection:
         return matchers
 
     @staticmethod
-    def view(matchers, now):
+    def view(matchers, now, *, exposure_same_market=False):
         matches, unmatched, exposures, remain = [], [], [], []
         for base, matcher in matchers.items():
             # Expiration / Exposure in a clone preserves event-time ordering of
@@ -114,7 +115,8 @@ class AccountProjection:
             clone.find_not_match_order(now_ms=now)
             matches.extend(asdict(x) for x in matcher.records)
             unmatched.extend({**asdict(x), "base":base} for x in clone.match_orders + clone.buy_not_match_orders + clone.sell_not_match_orders)
-            exposures.extend({**asdict(x), "base":base} for x in clone.handle_not_match_order())
+            exposures.extend({**asdict(x), "base":base}
+                             for x in clone.handle_not_match_order(same_market=exposure_same_market))
             remain.extend(asdict(x) for x in clone.buy_not_match_orders + clone.sell_not_match_orders)
         matches.sort(key=lambda row: row["event_time_ms"], reverse=True)
         return {"matches":matches, "unmatched":unmatched, "exposures":exposures, "remain":remain}
@@ -157,11 +159,10 @@ class AccountProjection:
         audit_due = time.monotonic() - self.last_check >= 3600 or reset or not self.snapshot or aliases_changed
         if not added and not audit_due and now < self.next_expiry:
             return self.snapshot
-        result = self.view(self.matchers, max(now,self.last_event))
+        result = self.view(self.matchers, max(now,self.last_event), exposure_same_market=self.exposure_same_market)
         if audit_due:
             # Independently re-read the durable journal, not the in-memory list.
-            audit = AccountProjection(self.root, self.matching_rules)
-            checked, _ = audit.journal.read(limit=self.journal.offset)
+            checked, _ = Journal(self.journal.path).read(limit=self.journal.offset)
             # Same byte cutoff as current projection.
             audit_records, audit_seen = [], set()
             for offset,row in checked:
@@ -171,7 +172,7 @@ class AccountProjection:
                 audit_seen.add(identity)
                 audit_records.append((_event_time(callback_event(row)),offset,row))
             rebuilt = self.rebuild(audit_records)
-            corrected = self.view(rebuilt,max(now,self.last_event))
+            corrected = self.view(rebuilt,max(now,self.last_event), exposure_same_market=self.exposure_same_market)
             self.check_status = "一致" if corrected == result else "差异已重建"
             self.matchers, self.events, self.seen = rebuilt, audit_records, audit_seen
             self.last_event = max((t for t,_,_ in audit_records),default=-1)

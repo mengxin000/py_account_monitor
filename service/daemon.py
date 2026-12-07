@@ -86,10 +86,14 @@ def _generate_and_send_reports(monitors, email_path, base, day, service_config=N
                 if not day_dir.exists():
                     continue
                 sources = read_trade_sources(day_dir)
+                hyperliquid_auto = getattr(monitor, "hyperliquid_auto", False)
                 replay_day(day_dir, aliases=aliases, trade_sources=sources,
-                           matching_rules=getattr(monitor.config, "matching_rules", None))
+                           matching_rules=getattr(monitor.config, "matching_rules", None),
+                           exposure_same_market=hyperliquid_auto)
                 data = load_report_data(day_dir, monitor.config.account_id,
                                         aliases=aliases, trade_sources=sources)
+                if hyperliquid_auto:
+                    data.basis_profit = None  # Also ignore old perp-mode snapshots after a config switch.
                 data.funding_markets = configured_markets(monitor.config)
                 xlsx = build_workbook(data, output_dir / f"{monitor.config.account_id}_{day}.xlsx")
                 prior_profit = load_prior_six_days_trade_profit(day_dir, aliases)

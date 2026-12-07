@@ -40,6 +40,9 @@ def funding_source(row):
 
 def funding_breakdown(rows, markets):
     markets = list(markets)
+    hl_auto = ("hyperliquid", "auto") in markets
+    markets = [(exchange, "perp" if (exchange, market) == ("hyperliquid", "auto") else market)
+               for exchange, market in markets]
     totals = dict.fromkeys(markets, 0.0)
     for row in rows:
         value = row.get("data", row)
@@ -60,7 +63,8 @@ def funding_breakdown(rows, markets):
     result = []
     for (exchange, market), amount in totals.items():
         label = EXCHANGE_NAMES.get(exchange, exchange or "未归属")
-        if counts[exchange] > 1 or (exchange, market) == ("hyperliquid", "spot"):
+        if (counts[exchange] > 1 or (exchange, market) == ("hyperliquid", "spot")
+                or (hl_auto and (exchange, market) == ("hyperliquid", "perp"))):
             suffix = MARKET_NAMES.get(market, market or "未归属市场")
             label += (" " if suffix[0].isascii() else "") + suffix
         result.append({"label": label + "资费", "income": amount})

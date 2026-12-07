@@ -265,8 +265,10 @@ class BinanceAccountMonitor:
             raise ValueError(f"unsupported futures.mode: {config.futures_mode}")
         validate_hyperliquid(config.hyperliquid)
         self.uses_hyperliquid = bool(config.hyperliquid.get("enabled", False))
-        self.hyperliquid_spot = self.uses_hyperliquid and config.hyperliquid.get("market") == "spot"
-        self.basis_diagnostic_enabled = (self.uses_hyperliquid and not self.hyperliquid_spot
+        hyperliquid_market = config.hyperliquid.get("market", "perp") if self.uses_hyperliquid else None
+        self.hyperliquid_spot = hyperliquid_market == "spot"
+        self.hyperliquid_auto = hyperliquid_market == "auto"
+        self.basis_diagnostic_enabled = (hyperliquid_market == "perp"
                                          and config.futures_mode == "usdm")
         self.uses_okx = bool(config.okx.get("enabled", False))
         has_report_leg = (config.spot_mode != "none" or config.futures_mode != "none"

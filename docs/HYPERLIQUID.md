@@ -80,6 +80,12 @@ Binance永续 + Hyperliquid永续：将上例币安腿`market`改为`usdm`或`pm
 
 公共行情沿用已有挂单按需订阅和成交窗口。Binance 合约使用 `bookTicker`，Hyperliquid 现货使用 `bbo`，以原生交易对订阅（例如 `@107`）。归档仍在 `runtime/raw`，现货原生 ID 做文件名转义，例如 `hyperliquid/%40107`、`hyperliquid/PURR%2FUSDC`。总开关仍是多账户配置里的 `market_data.enabled`。
 
+### 同时监控 Hyperliquid 现货和永续
+
+把上例 Hyperliquid 腿的 `market` 从 `spot` 改为 `auto`，Binance 腿保持不变。同一个 Hyperliquid 账户、同一条私有流会采集两类挂单和成交，每条记录仍标记实际市场。普通配对仍按现有订单 ID 规则；仅 `auto` 的 Exposure 在同基础币内按现货、永续分开，不能跨类型冲抵。单独回放 `auto` 账户时，用 `--account-config` 指向该账户配置以应用相同规则。
+
+Hyperliquid 只统计一份整户权益，资金费仍仅来自永续。`auto` 不计算双永续基差损益；`spot`、`perp` 原有的 Exposure 口径不变。建议在 09:30 换日后切换；当日回放使用当前配置，不同模式不会在同一天分别计算 Exposure。
+
 换回Binance现货 + Binance永续：保留币安腿，将`hedge`改为：
 
 ```json

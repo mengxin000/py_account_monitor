@@ -304,51 +304,53 @@ class LegacyMatcher:
                 self.match_orders.pop(index)
         return moved
 
-    def handle_not_match_order(self) -> list[ExposureMatch]:
-        result: list[ExposureMatch] = []
+    def handle_not_match_order(self, *, same_market: bool = False) -> list[ExposureMatch]:
         with self._lock:
             self._check_association()
-            if not self.buy_not_match_orders or not self.sell_not_match_orders:
-                return result
-            exposure_symbol = self.buy_not_match_orders[0].symbol or self.sell_not_match_orders[0].symbol
-            buy_total = sum(o.quantity for o in self.buy_not_match_orders)
-            sell_total = sum(o.quantity for o in self.sell_not_match_orders)
-            remain_buy = min(buy_total, sell_total)
-            remain_sell = remain_buy
-            buy_sum = sell_sum = buy_fee = sell_fee = 0.0
-            while remain_buy > 1e-8 and self.buy_not_match_orders:
-                buy = self.buy_not_match_orders[0]
-                if buy.quantity < 1e-8:
-                    self.buy_not_match_orders.pop(0)
+            buys, sells = self.buy_not_match_orders, self.sell_not_match_orders
+            if not same_market:
+                return self._match_exposure(buys, sells)
+            result: list[ExposureMatch] = []
+            for market in ("spot", "futures"):
+                market_buys = [order for order in buys if order.market_type == market]
+                market_sells = [order for order in sells if order.market_type == market]
+                result.extend(self._match_exposure(market_buys, market_sells))
+                # Keep unmatched orders, including unknown markets, in their original FIFO order.
+                remaining = {id(order) for order in (*market_buys, *market_sells)}
+                buys[:] = [order for order in buys if order.market_type != market or id(order) in remaining]
+                sells[:] = [order for order in sells if order.market_type != market or id(order) in remaining]
+            return result
+
+    def _match_exposure(self, buys: list[MatchOrder], sells: list[MatchOrder]) -> list[ExposureMatch]:
+        if not buys or not sells:
+            return []
+        exposure_symbol = buys[0].symbol or sells[0].symbol
+        matched = min(sum(o.quantity for o in buys), sum(o.quantity for o in sells))
+
+        def consume(orders):
+            remain = matched
+            amount = fee = 0.0
+            while remain > 1e-8 and orders:
+                order = orders[0]
+                if order.quantity < 1e-8:
+                    orders.pop(0)
                     continue
-                qty = min(buy.quantity, remain_buy)
-                buy_sum += buy.price * qty
-                allocated_fee = buy.fee * (qty / buy.quantity)
-                buy_fee += allocated_fee
-                buy.fee -= allocated_fee
-                buy.quantity -= qty
-                remain_buy -= qty
-                if buy.quantity < 1e-8:
-                    self.buy_not_match_orders.pop(0)
-            while remain_sell > 1e-8 and self.sell_not_match_orders:
-                sell = self.sell_not_match_orders[0]
-                if sell.quantity < 1e-8:
-                    self.sell_not_match_orders.pop(0)
-                    continue
-                qty = min(sell.quantity, remain_sell)
-                sell_sum += sell.price * qty
-                allocated_fee = sell.fee * (qty / sell.quantity)
-                sell_fee += allocated_fee
-                sell.fee -= allocated_fee
-                sell.quantity -= qty
-                remain_sell -= qty
-                if sell.quantity < 1e-8:
-                    self.sell_not_match_orders.pop(0)
-            delta = sell_sum - buy_sum - buy_fee - sell_fee
-            if abs(delta) < 2:
-                self.deal_profit += delta
-            self.exposure_records.append(
-                ExposureMatch("", "", min(buy_total, sell_total), buy_sum, sell_sum, buy_fee, sell_fee, delta, exposure_symbol)
-            )
-            result.extend(self.exposure_records[-1:])
-        return result
+                qty = min(order.quantity, remain)
+                amount += order.price * qty
+                allocated_fee = order.fee * (qty / order.quantity)
+                fee += allocated_fee
+                order.fee -= allocated_fee
+                order.quantity -= qty
+                remain -= qty
+                if order.quantity < 1e-8:
+                    orders.pop(0)
+            return amount, fee
+
+        buy_sum, buy_fee = consume(buys)
+        sell_sum, sell_fee = consume(sells)
+        delta = sell_sum - buy_sum - buy_fee - sell_fee
+        if abs(delta) < 2:
+            self.deal_profit += delta
+        record = ExposureMatch("", "", matched, buy_sum, sell_sum, buy_fee, sell_fee, delta, exposure_symbol)
+        self.exposure_records.append(record)
+        return [record]
