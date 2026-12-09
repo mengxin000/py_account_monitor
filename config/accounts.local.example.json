@@ -16,6 +16,7 @@
     "unsubscribe_idle_seconds": 60,
     "retention_days": 3
   },
+  "trade_profit_start_day": null,
   "first_report_delay_seconds": 180,
   "report_interval_seconds": 1800
 }

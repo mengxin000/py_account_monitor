@@ -26,6 +26,7 @@ try:
     from ..reports.excel_report import build_workbook
     from ..reports.html_report import build_html
     from ..reports.report_data import load_prior_six_days_trade_profit, load_report_data
+    from ..reports.daily_trade_profit import load_cumulative_prior_trade_profit, parse_trade_profit_start_day
     from ..reports.funding import configured_markets
     from ..reports.basis_diagnostic import build_basis_diagnostic
     from ..replay.batch_replay import replay_day, load_underlying_alias, read_trade_sources
@@ -37,6 +38,7 @@ except ImportError:  # running from the project directory
     from reports.excel_report import build_workbook
     from reports.html_report import build_html
     from reports.report_data import load_prior_six_days_trade_profit, load_report_data
+    from reports.daily_trade_profit import load_cumulative_prior_trade_profit, parse_trade_profit_start_day
     from reports.funding import configured_markets
     from reports.basis_diagnostic import build_basis_diagnostic
     from replay.batch_replay import replay_day, load_underlying_alias, read_trade_sources
@@ -64,6 +66,7 @@ def _validate_accounts(configs) -> None:
 
 def _generate_and_send_reports(monitors, email_path, base, day, service_config=None, *, final=False):
     """Blocking report transaction; callers must run this outside the event loop."""
+    start_day = parse_trade_profit_start_day((service_config or {}).get("trade_profit_start_day"))
     with _REPORT_LOCK:
         attachments = []
         html_parts = [f"<h2>Binance账户监控报告 {day}</h2>"]
@@ -96,9 +99,17 @@ def _generate_and_send_reports(monitors, email_path, base, day, service_config=N
                     data.basis_profit = None  # Also ignore old perp-mode snapshots after a config switch.
                 data.funding_markets = configured_markets(monitor.config)
                 xlsx = build_workbook(data, output_dir / f"{monitor.config.account_id}_{day}.xlsx")
-                prior_profit = load_prior_six_days_trade_profit(day_dir, aliases)
+                if start_day is None:
+                    prior_profit = load_prior_six_days_trade_profit(day_dir, aliases)
+                else:
+                    try:
+                        prior_profit = load_cumulative_prior_trade_profit(day_dir, data, start_day, final=final)
+                    except (OSError, ValueError, TypeError, OverflowError):
+                        LOGGER.exception("cumulative trade profit unavailable account=%s day=%s",
+                                         monitor.config.account_id, day)
+                        prior_profit = None
                 html_path = build_html(data, output_dir / f"{monitor.config.account_id}_{day}.html",
-                                       prior_trade_profit=prior_profit)
+                                       prior_trade_profit=prior_profit, trade_profit_start_day=start_day)
                 attachments.append(xlsx)
                 html_parts.append(html_path.read_text(encoding="utf-8"))
                 LOGGER.info("report generated account=%s final=%s xlsx=%s", monitor.config.account_id, final, xlsx)
@@ -167,6 +178,7 @@ def _resolve(base: Path, value: str) -> Path:
 
 def _load_service(path: Path) -> tuple[list[Path], Path | None, float, float]:
     data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    parse_trade_profit_start_day(data.get("trade_profit_start_day"))
     base = path.parent
     account_files = [_resolve(base, str(item)) for item in data.get("accounts", [])]
     if not account_files:

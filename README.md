@@ -226,6 +226,10 @@ cp config/email.local.example.json config/email.local.json
 其中`first_report_delay_seconds`: 60,`report_interval_seconds`: 1800   用于调整邮件发送的时间，
 first_report_delay_seconds是程序启动后第一封邮件发送时间，report_interval_seconds是下一封邮件发送间隔时间，单位为秒
 
+要将邮件「基础币汇总」里的近 7 日收益替换为固定起算日累计，在多账户配置中设置 `"trade_profit_start_day": "20261201"`（示例日期；按 09:30 交易日，含起算日），重启生效。未设置或填 `null` 时保留近 7 日口径。
+
+首次从已有的 `matches/*.jsonl` 和 `exposure_matches.jsonl` 取历史结果，不重放原始成交。每个账户的 `runtime/<account_id>/daily_trade_profit.json` 按日保存结果；09:30 结报覆盖上一交易日条目，普通邮件用当日最新结果加上此前累计，不重复入账。只累计普通配对与 Exposure 配对收益，不含资金费和基差；Excel 不变。
+
 `config/accounts.local.json` 可添加以下配置，将外部 JSON 附加到定时邮件和 09:30 换日邮件：
 
 ```json
